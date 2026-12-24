@@ -1,0 +1,5 @@
+Package {
+    name: "plume"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["step", "plume_frame"] }
+}

@@ -1,0 +1,161 @@
+namespace plume
+
+// 28 x 28 horizontal slices, 48 levels. Each cell stores x,y,z
+// velocity relative to the mean updraft, plus pressure.
+priv fn sample(a: [f32], x: f32, y: f32, z: f32, c: u64) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    let p = 4 * (i + k * 28 + j * 784) + c
+    let u = x - i.to_f32()
+    let v = y - j.to_f32()
+    let w = z - k.to_f32()
+    let lo = (a[p] * (1.0-u) + a[p+4] * u) * (1.0-w) + (a[p+112] * (1.0-u) + a[p+116] * u) * w
+    let hi = (a[p+3136] * (1.0-u) + a[p+3140] * u) * (1.0-w) + (a[p+3248] * (1.0-u) + a[p+3252] * u) * w
+    lo * (1.0-v) + hi * v
+}
+
+priv fn bound(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 26.99)
+}
+
+// Fixed 30 Hz semi-Lagrangian advection. The caller swaps grids each tick.
+@export("step")
+pub fn step(a: [f32], mut b: [f32], mut particles: [f32], t: f32, lift: f32, curl: f32, wind: f32) {
+    let dt: f32 = 1.0 / 30.0
+    for j in 1..47 {
+        let y = j.to_f32()
+        let strength = std.f32.min(y * 0.17, 1.0) * curl
+        let phase = y * 0.48 - t * 2.6
+        let drift = std.f32.sin(phase) * 3.5
+        let sway = std.f32.cos(phase * 0.73) * 3.0
+        for k in 1..27 {
+            let z = k.to_f32()
+            let fx = strength * (drift + 6.0 * std.f32.sin(z * 0.84 + phase * 1.47))
+            for i in 1..27 {
+                let x = i.to_f32()
+                let p = (i + k * 28 + j * 784) * 4
+                let u = bound(x - dt * (a[p] + wind))
+                let v = std.f32.clamp(y - dt * (a[p+1] + lift), 0.0, 46.99)
+                let w = bound(z - dt * a[p+2])
+                let fy = strength * 5.0 * std.f32.cos(x * 0.85 + z * 0.63 + t * 2.1)
+                let fz = strength * (sway + 6.0 * std.f32.cos(x * 0.97 - phase))
+                b[p] = sample(a,u,v,w,0) * 0.987 + fx * dt
+                b[p+1] = sample(a,u,v,w,1) * 0.987 + fy * dt
+                b[p+2] = sample(a,u,v,w,2) * 0.987 + fz * dt
+                b[p+3] = a[p+3] * 0.8
+            }
+        }
+    }
+    project(mut b)
+    for n in 0..(particles.len() / 4) {
+        let p = n * 4
+        let age = particles[p+3] + dt
+        particles[p+3] = age
+        if age < 0.0 { continue }
+        let x = particles[p]
+        let y = particles[p+1]
+        let z = particles[p+2]
+        if age > 8.0 || y >= 46.9 || x < 0.0 || x >= 27.0 || z < 0.0 || z >= 27.0 {
+            let angle = n.to_f32() * 2.4 + t * 7.0
+            let radius = 0.92 * std.f32.sqrt((n % 173).to_f32() / 173.0)
+            particles[p] = 13.5 + radius * std.f32.cos(angle)
+            particles[p+1] = 0.0
+            particles[p+2] = 13.5 + radius * std.f32.sin(angle)
+            particles[p+3] = 0.0
+            continue
+        }
+        particles[p] += dt * (sample(b,x,y,z,0) + wind)
+        particles[p+1] += dt * std.f32.max(0.5, lift + sample(b,x,y,z,1))
+        particles[p+2] += dt * sample(b,x,y,z,2)
+    }
+}
+
+// Gauss-Seidel pressure solve, followed by subtraction of its gradient.
+priv fn project(mut b: [f32]) {
+    for pass in 0..6 {
+        for j in 1..47 {
+            for k in 1..27 {
+                for i in 1..27 {
+                    let p = (i + k * 28 + j * 784) * 4
+                    let q = p + 3
+                    if pass < 5 {
+                        let div = (b[p+4]-b[p-4] + b[p+3137]-b[p-3135] + b[p+114]-b[p-110]) * 0.5
+                        b[q] = (b[q-4]+b[q+4]+b[q-112]+b[q+112]+b[q-3136]+b[q+3136]-div) / 6.0
+                    } else {
+                        b[p] -= (b[q+4]-b[q-4]) * 0.5
+                        b[p+1] -= (b[q+3136]-b[q-3136]) * 0.5
+                        b[p+2] -= (b[q+112]-b[q-112]) * 0.5
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "interpolates between grid levels" {
+    let a: Vec<f32> = []
+    for i in 0..3253 {
+        a.push((i / 3136).to_f32())
+    }
+    assert sample(a.view_of(), 0.5, 0.25, 0.5, 0) == 0.25
+}
+
+test "backtraces stay inside the grid" {
+    assert bound(-1.0) == 0.0
+    assert bound(28.0) < 27.0
+}
+
+// Both GPU hosts retain this 16-float frame record. The final four values
+// in Params are tick, time debt for interpolation, warmup and step count.
+@export("plume_frame")
+pub fn frame(mut state: [f32], elapsed: f32, running: bool) -> u32 {
+    let dt: f32 = 1.0 / 30.0
+    state[10] = dt
+    state[11] = 0.987
+    state[15] = 0.0
+    if running {
+        state[13] += std.f32.clamp(elapsed, 0.0, 0.1)
+        while state[14] >= 1.0 && state[15] < 6.0 {
+            state[14] -= 1.0
+            state[15] += 1.0
+        }
+        while state[13] >= dt && state[15] < 9.0 {
+            state[13] -= dt
+            state[15] += 1.0
+        }
+        if state[12] == 0.0 && state[15] == 0.0 { state[15] = 1.0 }
+    }
+    state[0] = state[12] * dt
+    state[12] += state[15]
+    // Even Jacobi pass count ensures projection always writes grid A.
+    8
+}
+
+test "GPU clock caps catchup, freezes, and restarts at time zero" {
+    let s: Vec<f32> = []
+    for i in 0..16 { s.push(0.0) }
+    s[14] = 210.0
+    let passes = frame(mut s.items.slice_mut(0,16), 1.0, true)
+    assert passes % 2 == 0
+    assert s[0] == 0.0 && s[15] <= 9.0 && s[14] == 204.0
+    let tick = s[12]
+    assert frame(mut s.items.slice_mut(0,16), 1.0, false) == passes
+    assert s[12] == tick && s[15] == 0.0
+}
+
+test "60 Hz rendering alternates interpolated and advanced frames" {
+    let s: Vec<f32> = []
+    for i in 0..16 { s.push(0.0) }
+    s[12] = 240.0
+    let half: f32 = 1.0 / 60.0
+    for i in 0..60 {
+        assert frame(mut s.items.slice_mut(0,16), half, true) == 8
+        if i % 2 == 0 {
+            assert s[15] == 0.0 && s[13] == half
+        } else {
+            assert s[15] == 1.0 && s[13] == 0.0
+        }
+    }
+    assert s[12] == 270.0
+}
